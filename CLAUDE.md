@@ -99,7 +99,7 @@ uv run mkdocs build         # Build static docs
    - All models use Pydantic for validation
 
 5. **MCP Server** (`fli/mcp/`)
-   - FastMCP-based server with five tools: `search_flights`, `search_dates`, `search_explore`, `get_booking_options`, `find_airports`
+   - FastMCP-based server with six tools: `search_flights`, `search_dates`, `search_explore`, `get_booking_options`, `find_airports`, `compare_alternatives`
    - Industry-standard parameter naming: `origin`, `destination`, `cabin_class`, `max_stops`
    - Per-flight booking deep-link URLs (`tfs` protobuf) in every search result
    - Prompt templates for guided searches
@@ -203,7 +203,7 @@ Consequences to keep in mind when changing search code:
 ## Key Files and Entry Points
 
 - `fli/cli/main.py` - CLI entry point and command registration
-- `fli/mcp/server.py` - MCP server with `search_flights`, `search_dates`, and `search_explore` tools
+- `fli/mcp/server.py` - MCP server with `search_flights`, `search_dates`, `search_explore` and `compare_alternatives` tools
 - `fli/core/parsers.py` - Shared parsing utilities
 - `fli/core/builders.py` - Shared filter building utilities
 - `fli/search/flights.py` - Core flight search implementation
@@ -263,6 +263,23 @@ Find cheapest travel dates within a range.
 
 **Response:** Each date result carries a `booking_url` deep-linking to Google
 Flights for that specific date (and return date for round trips).
+
+### `compare_alternatives`
+Same trip from/to several airports, ranked by price. Local addition (this fork).
+
+- Not a default: the server `instructions` and tool docs tell the agent to search the
+  requested route first, and to use this only when the price is not low and **after
+  telling the user** it is switching airports. Never switch origin silently.
+- `alternative_origins` / `alternative_destinations`: omit for the automatic suggestions
+  in `fli/core/alternatives.py` (origins: same city + nearby cities; destinations:
+  same city only), pass `[]` for none. At most `MAX_COMPARE_PAIRS` (6) pairs; each costs
+  a full `search_flights`.
+- Each row has `price`, `savings_vs_base`, `cheapest` (and `fastest` when different) and
+  `notes`: a NEARBY airport is another city, so the fare excludes the trip to it.
+
+Every serialized flight carries door-to-door travel time (layovers included):
+`travel_time` / `travel_time_minutes` / `stops`, prefixed `outbound_` / `return_` on round
+trips, `segments_travel_time` on multi-city. The CLI result tables show it per direction.
 
 ### `search_explore`
 Discover where you can fly cheaply when the destination is flexible

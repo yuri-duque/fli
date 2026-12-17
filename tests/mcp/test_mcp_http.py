@@ -20,6 +20,7 @@ EXPECTED_TOOLS = {
     "search_explore",
     "find_airports",
     "get_booking_options",
+    "compare_alternatives",
 }
 
 

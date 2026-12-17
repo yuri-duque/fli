@@ -35,6 +35,8 @@ from fli.core import (
     resolve_airports,
     search_airports,
 )
+from fli.core.alternatives import DIFFERENT_AIRPORT_NOTE, SAME_CITY, alternatives_for
+from fli.core.durations import format_duration
 from fli.core.parsers import ParseError
 from fli.models import (
     Airline,
@@ -96,8 +98,40 @@ CONFIG = FlightSearchConfig()
 CONFIG_SCHEMA = FlightSearchConfig.model_json_schema()
 
 
+_SERVER_INSTRUCTIONS = """\
+Flight search over Google Flights.
+
+PRESENTING RESULTS
+- Show flights in a table. Always include the travel time of each direction: the
+  time from takeoff at the departure airport to landing at the arrival airport,
+  layovers included (`travel_time`, or `outbound_travel_time` and
+  `return_travel_time` on round trips), plus the stops and each layover's length.
+
+SEARCH THE REQUESTED ROUTE FIRST
+- Search exactly what the traveller asked for (airports, dates) before anything else.
+- Do NOT switch to other airports just because you can. Switch only when prices
+  are not low: the traveller says the fare is expensive, or nothing meets the
+  budget they gave. Fares that look fine for the route are the answer.
+
+WHEN THE PRICE IS NOT LOW
+- Tell the traveller before changing the search, in one line: that the price on
+  the requested route is not low, and which other airports you will try and why
+  (e.g. "saindo do Rio ficou caro; vou comparar com São Paulo e Belo Horizonte").
+  Never switch origin or destination silently.
+- Then use `compare_alternatives` (other departure/arrival airports, ranked by
+  price with `savings_vs_base`). The traveller may also name airports to try
+  (São Paulo, Belo Horizonte, ...): pass them as `alternative_origins`.
+- Other levers, cheapest first to try: `search_dates` for cheaper days; relax
+  `max_layover`; filter `airlines` to carriers that route through a hub (AV via
+  Bogotá, CM via Panamá, TP via Lisboa, IB via Madrid, TK via Istanbul).
+- A NEARBY airport is another city: the fare covers only the main flight. Say
+  so, and that the transfer to that airport costs extra money and time.
+"""
+
+
 mcp = FastMCP(
     "Flight Search MCP Server",
+    instructions=_SERVER_INSTRUCTIONS,
     icons=[
         Icon(
             src="data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAxMDAgMTAwIj48dGV4dCB5PSIuOWVtIiBmb250LXNpemU9IjkwIj7inIjvuI88L3RleHQ+PC9zdmc+",
@@ -596,6 +630,51 @@ def _flight_extras(flight: Any) -> dict[str, Any]:
     return out
 
 
+def _segment_timing(flight: Any) -> dict[str, Any]:
+    """Door-to-door timing of one direction: first takeoff to final landing, layovers included.
+
+    ``duration`` is Google's own per-itinerary figure, so it is right across
+    time zones (local departure/arrival clocks are not comparable). Flights are
+    duck-typed here; one without an integer ``duration`` yields no fields.
+    """
+    minutes = getattr(flight, "duration", None)
+    if isinstance(minutes, bool) or not isinstance(minutes, int):
+        return {}
+    out: dict[str, Any] = {
+        "travel_time_minutes": minutes,
+        "travel_time": format_duration(minutes),
+    }
+    stops = getattr(flight, "stops", None)
+    if isinstance(stops, int) and not isinstance(stops, bool):
+        out["stops"] = stops
+    return out
+
+
+def _travel_time_fields(segments: list[Any], is_round_trip: bool) -> dict[str, Any]:
+    """Travel-time fields for a result, shaped like its trip type.
+
+    One direction: ``travel_time``, ``travel_time_minutes``, ``stops``. Round
+    trip: the same three, prefixed ``outbound_`` and ``return_``. Anything else
+    (multi-city): ``segments_travel_time``, one entry per leg.
+    """
+    timings = [_segment_timing(seg) for seg in segments]
+    if not all(timings):
+        return {}
+    if len(segments) == 1:
+        return timings[0]
+    if len(segments) == 2 and is_round_trip:
+        return {
+            f"{prefix}_{key}": value
+            for prefix, timing in zip(("outbound", "return"), timings, strict=True)
+            for key, value in timing.items()
+        }
+    return {
+        "segments_travel_time": [
+            {"segment": i, **timing} for i, timing in enumerate(timings, start=1)
+        ]
+    }
+
+
 def _serialize_flight_result(
     flight: Any,
     is_round_trip: bool = False,
@@ -609,6 +688,7 @@ def _serialize_flight_result(
             "currency": flight.currency or CONFIG.default_currency,
             "legs": [_serialize_flight_leg(leg) for leg in flight.legs],
         }
+        out.update(_travel_time_fields([flight], is_round_trip))
         out.update(_flight_extras(flight))
         if booking_url:
             out["booking_url"] = booking_url
@@ -627,6 +707,7 @@ def _serialize_flight_result(
                 *[_serialize_flight_leg(leg) for leg in return_flight.legs],
             ],
         }
+        out.update(_travel_time_fields(segments, is_round_trip))
         out.update(_flight_extras(outbound))
         return_extras = _flight_extras(return_flight)
         if return_extras:
@@ -643,6 +724,7 @@ def _serialize_flight_result(
         "currency": price_segment.currency or CONFIG.default_currency,
         "legs": [_serialize_flight_leg(leg) for segment in segments for leg in segment.legs],
     }
+    out.update(_travel_time_fields(segments, is_round_trip))
     out.update(_flight_extras(price_segment))
     if booking_url:
         out["booking_url"] = booking_url
@@ -1486,8 +1568,16 @@ def search_flights(
 ) -> dict[str, Any]:
     """Search for flights between two airports on a specific date.
 
-    Returns a list of available flights with prices, durations, and leg details.
+    Returns a list of available flights with prices, travel times, and leg details.
     Supports one-way and round-trip searches with various filtering options.
+
+    Each flight carries its door-to-door travel time (first takeoff to final
+    landing, layovers included) as `travel_time` / `travel_time_minutes` and
+    `stops`; round trips carry the same fields prefixed `outbound_` and
+    `return_`. Show it in the results table.
+
+    Search the route the traveller asked for first. If the fares are not low,
+    tell the traveller, then try other airports with `compare_alternatives`.
 
     On failure (`success: false`), the response also carries `error_type`
     (e.g. `validation_error`, `timeout`, `parse_error`) and a `retryable`
@@ -2060,6 +2150,267 @@ def _find_airports_impl(query: str, limit: int = 10) -> dict[str, Any]:
     }
 
 
+# -----------------------------------------------------------------------------
+# compare_alternatives — "this is too expensive": try other airports
+# -----------------------------------------------------------------------------
+
+# Each pair costs a full `search_flights` (1 + top_n page fetches), so the
+# comparison is bounded to keep it quick and polite to Google's rate limits.
+MAX_COMPARE_PAIRS = 6
+
+
+def _unique(codes: list[str]) -> list[str]:
+    """Upper-case, strip and de-duplicate airport codes, keeping order."""
+    seen: dict[str, None] = {}
+    for code in codes:
+        code = code.strip().upper()
+        if code:
+            seen.setdefault(code)
+    return list(seen)
+
+
+def _result_travel_minutes(flight: dict[str, Any]) -> int | None:
+    """Total door-to-door minutes of a serialized result (all directions), if known."""
+    if "travel_time_minutes" in flight:
+        return flight["travel_time_minutes"]
+    if "outbound_travel_time_minutes" in flight and "return_travel_time_minutes" in flight:
+        return flight["outbound_travel_time_minutes"] + flight["return_travel_time_minutes"]
+    segments = flight.get("segments_travel_time")
+    if segments:
+        return sum(s["travel_time_minutes"] for s in segments)
+    return None
+
+
+def _compare_pairs(
+    origins: list[str], destinations: list[str], base_origin: str, base_destination: str
+) -> list[tuple[str, str]]:
+    """Airport pairs to search, most informative first, capped at MAX_COMPARE_PAIRS.
+
+    Order: every origin to the base destination (the usual saving), then the
+    base origin to every other destination, then the remaining combinations.
+    """
+    ordered = [(o, base_destination) for o in origins]
+    ordered += [(base_origin, d) for d in destinations if d != base_destination]
+    ordered += [(o, d) for o in origins for d in destinations if (o, d) not in ordered]
+    return ordered
+
+
+def _airport_note(base: str, code: str) -> str | None:
+    """Describe what using ``code`` instead of ``base`` costs (None for the base itself)."""
+    if code == base:
+        return None
+    for alt in alternatives_for(base):
+        if alt.code == code:
+            return alt.note
+    return DIFFERENT_AIRPORT_NOTE
+
+
+def _execute_compare_alternatives(
+    base_params: FlightSearchParams,
+    alternative_origins: list[str] | None,
+    alternative_destinations: list[str] | None,
+) -> dict[str, Any]:
+    """Run the same search from/to several airports and rank them by price."""
+    base_origin = base_params.origin.split(",")[0].strip().upper()
+    base_destination = base_params.destination.split(",")[0].strip().upper()
+
+    if alternative_origins is None:
+        alternative_origins = [a.code for a in alternatives_for(base_origin)]
+    if alternative_destinations is None:
+        # Destination detours are rarer and cost a transfer; by default only the
+        # same-city airports (e.g. CDG vs ORY) are tried.
+        alternative_destinations = [
+            a.code for a in alternatives_for(base_destination) if a.relation == SAME_CITY
+        ]
+
+    origins = _unique([base_origin, *alternative_origins])
+    destinations = _unique([base_destination, *alternative_destinations])
+    try:  # fail early, with the usual message, on an unknown airport code
+        _resolve_airports(",".join([*origins, *destinations]))
+    except ParseError as e:
+        return {
+            "success": False,
+            "error": str(e),
+            "comparison": [],
+            **classify_error(e).as_fields(),
+        }
+
+    pairs = _compare_pairs(origins, destinations, base_origin, base_destination)
+    skipped = max(0, len(pairs) - MAX_COMPARE_PAIRS)
+    pairs = pairs[:MAX_COMPARE_PAIRS]
+
+    rows: list[dict[str, Any]] = []
+    failed: list[dict[str, Any]] = []
+    for origin, destination in pairs:
+        result = _execute_flight_search(
+            base_params.model_copy(
+                update={"origin": origin, "destination": destination, "sort_by": "CHEAPEST"}
+            )
+        )
+        priced = [f for f in result.get("flights", []) if f.get("price") is not None]
+        if not result.get("success") or not priced:
+            failed.append(
+                {
+                    "origin": origin,
+                    "destination": destination,
+                    "error": result.get("error") or "No priced flights found.",
+                    **({"error_type": result["error_type"]} if "error_type" in result else {}),
+                }
+            )
+            continue
+        cheapest = min(priced, key=lambda f: f["price"])
+        timed = [(t, f) for f in priced if (t := _result_travel_minutes(f)) is not None]
+        fastest = min(timed, key=lambda tf: tf[0])[1] if timed else None
+        row: dict[str, Any] = {
+            "origin": origin,
+            "destination": destination,
+            "is_base": origin == base_origin and destination == base_destination,
+            "price": cheapest["price"],
+            "currency": cheapest.get("currency"),
+            "cheapest": cheapest,
+        }
+        if fastest is not None and fastest is not cheapest:
+            row["fastest"] = fastest
+        notes = [
+            note
+            for note in (
+                _airport_note(base_origin, origin),
+                _airport_note(base_destination, destination),
+            )
+            if note
+        ]
+        if notes:
+            row["notes"] = list(dict.fromkeys(notes))
+        rows.append(row)
+
+    if not rows:
+        return {
+            "success": False,
+            "error": "No priced flights found for any airport pair.",
+            "comparison": [],
+            "failed": failed,
+        }
+
+    rows.sort(key=lambda r: r["price"])
+    base_price = next((r["price"] for r in rows if r["is_base"]), None)
+    for rank, row in enumerate(rows, start=1):
+        row["rank"] = rank
+        if base_price is not None and not row["is_base"]:
+            row["savings_vs_base"] = round(base_price - row["price"], 2)
+            row["savings_pct"] = round(100 * (base_price - row["price"]) / base_price, 1)
+
+    out: dict[str, Any] = {
+        "success": True,
+        "base": {"origin": base_origin, "destination": base_destination},
+        "base_price": base_price,
+        "comparison": rows,
+        "searched_pairs": len(pairs),
+    }
+    if failed:
+        out["failed"] = failed
+    if base_price is None:
+        out["note"] = "The base route returned no priced flights, so savings are not computed."
+    if skipped:
+        out["skipped_pairs"] = skipped
+        out["note_skipped"] = (
+            f"{skipped} airport pair(s) were not searched (limit {MAX_COMPARE_PAIRS}); "
+            "pass alternative_origins/alternative_destinations to choose which."
+        )
+    return out
+
+
+@mcp.tool(
+    annotations={
+        "title": "Compare Alternative Airports",
+        "readOnlyHint": True,
+        "idempotentHint": True,
+    },
+)
+def compare_alternatives(
+    origin: Annotated[str, Field(description="Base departure airport IATA code (e.g., 'GIG')")],
+    destination: Annotated[str, Field(description="Base arrival airport IATA code (e.g., 'CDG')")],
+    departure_date: Annotated[str, Field(description="Outbound date in YYYY-MM-DD format")],
+    return_date: Annotated[
+        str | None, Field(description="Return date in YYYY-MM-DD format (omit for one-way)")
+    ] = None,
+    alternative_origins: Annotated[
+        list[str] | None,
+        Field(
+            description="Other departure airports to try (e.g., ['GRU', 'VCP', 'CNF'] for São "
+            "Paulo and Belo Horizonte). Omit to use automatic suggestions for the origin; "
+            "pass [] to try none."
+        ),
+    ] = None,
+    alternative_destinations: Annotated[
+        list[str] | None,
+        Field(
+            description="Other arrival airports to try (e.g., ['ORY']). Omit to try only "
+            "other airports of the same city; pass [] to try none."
+        ),
+    ] = None,
+    cabin_class: Annotated[
+        str, Field(description="ECONOMY, PREMIUM_ECONOMY, BUSINESS, or FIRST")
+    ] = CONFIG.default_cabin_class,
+    max_stops: Annotated[
+        str, Field(description="ANY, NON_STOP, ONE_STOP, or TWO_PLUS_STOPS")
+    ] = "ANY",
+    passengers: Annotated[int, Field(description="Number of adult passengers", ge=1)] = (
+        CONFIG.default_passengers
+    ),
+    airlines: Annotated[
+        list[str] | None, Field(description="Only these airline IATA codes (e.g., ['AV'])")
+    ] = None,
+    exclude_airlines: Annotated[
+        list[str] | None, Field(description="Exclude these airline IATA codes")
+    ] = None,
+    max_layover: Annotated[
+        int | None, Field(description="Maximum layover duration in minutes.", ge=1)
+    ] = None,
+    currency: Annotated[
+        str | None, Field(description="ISO 4217 currency code, e.g. 'BRL', 'USD'")
+    ] = None,
+    top_n: Annotated[
+        int,
+        Field(
+            description="Round-trip only: outbound options expanded per airport pair "
+            "(cost is `1 + top_n` page fetches per pair).",
+            ge=1,
+            le=10,
+        ),
+    ] = 3,
+) -> dict[str, Any]:
+    """Compare the same trip from and to several airports, ranked by price.
+
+    Do NOT use it by default: search the requested route first with `search_flights`.
+    Use it only when the price is not low (the traveller finds it expensive, or
+    nothing meets their budget), and tell the traveller beforehand that you are
+    switching to other airports and which. Fares often differ a lot between
+    nearby airports (Rio's GIG vs São Paulo's GRU, Belo Horizonte's CNF, Paris's
+    CDG vs ORY). Searches up to six airport pairs and returns them cheapest first,
+    each with its cheapest (and, when different, fastest) flight,
+    `savings_vs_base`, and travel times.
+
+    A NEARBY airport is in another city, so the price covers only the main flight:
+    tell the traveller to add the cost and time of getting there. Present the
+    comparison as a table that includes the travel time of each direction.
+    """
+    base_params = FlightSearchParams(
+        origin=origin,
+        destination=destination,
+        departure_date=departure_date,
+        return_date=return_date,
+        cabin_class=cabin_class,
+        max_stops=max_stops,
+        passengers=passengers or CONFIG.default_passengers,
+        airlines=airlines,
+        exclude_airlines=exclude_airlines,
+        max_layover=max_layover,
+        currency=currency,
+        top_n=top_n,
+    )
+    return _execute_compare_alternatives(base_params, alternative_origins, alternative_destinations)
+
+
 @mcp.tool(
     annotations={
         "title": "Search Airports",
@@ -2097,6 +2448,28 @@ def find_airports(
 # =============================================================================
 # Prompts
 # =============================================================================
+
+
+@mcp.prompt(
+    name="find-cheaper-alternatives",
+    description="Fare too expensive: tell the user, then compare other airports.",
+)
+def find_cheaper_alternatives_prompt(
+    origin: str,
+    destination: str,
+    departure_date: str,
+    return_date: str | None = None,
+) -> str:
+    """Create a helper prompt for the "this is too expensive" follow-up."""
+    dates = f"{departure_date}" + (f" to {return_date}" if return_date else "")
+    return (
+        f"The fare from {origin.upper()} to {destination.upper()} ({dates}) is not low. "
+        "First tell the user, in one line, that you are switching from the requested route "
+        "to other airports and which ones. Then call `compare_alternatives` and present a "
+        "table with the price, the savings against the original route, and the travel time "
+        "of each direction (layovers included). Remind the user that a different city's "
+        "airport needs an extra trip to reach."
+    )
 
 
 @mcp.prompt(

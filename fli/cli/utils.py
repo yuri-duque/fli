@@ -16,6 +16,7 @@ from fli.cli.console import console
 from fli.cli.enums import DayOfWeek
 from fli.core import format_price, format_price_axis_label, google_flights_url
 from fli.core.builders import normalize_date
+from fli.core.durations import format_duration
 from fli.core.parsers import ParseError
 from fli.core.parsers import parse_airlines as core_parse_airlines
 from fli.core.parsers import parse_max_stops as core_parse_max_stops
@@ -165,13 +166,6 @@ def format_airport(airport: Airport) -> str:
     name_parts = display_name(airport).split()[:3]  # Get first three words
     name = " ".join(name_parts)
     return f"{airport.name} ({name})"
-
-
-def format_duration(minutes: int) -> str:
-    """Format duration in minutes to hours and minutes."""
-    hours = minutes // 60
-    mins = minutes % 60
-    return f"{hours}h {mins}m"
 
 
 def serialize_airport(airport: Airport) -> dict[str, str]:
@@ -408,6 +402,23 @@ def emit_json(payload: dict[str, Any]) -> None:
     typer.echo(json.dumps(payload, indent=2))
 
 
+def _direction_label(idx: int, num_legs: int, is_multi_city: bool) -> str:
+    """Name of a result's ``idx``-th direction: empty for one-way, else Outbound/Return/Leg N."""
+    if num_legs == 1:
+        return ""
+    if is_multi_city:
+        return f"Leg {idx + 1}"
+    return "Outbound" if idx == 0 else "Return"
+
+
+def _travel_time_text(flight: Any) -> str:
+    """``"14h 45m (1 stop)"``: door-to-door time of one direction, layovers included."""
+    stops = (
+        "non-stop" if flight.stops == 0 else f"{flight.stops} stop{'s' if flight.stops > 1 else ''}"
+    )
+    return f"{format_duration(flight.duration)} ({stops})"
+
+
 def display_flight_results(
     flights: list,
     trip_type: TripType = TripType.ONE_WAY,
@@ -453,8 +464,14 @@ def display_flight_results(
             "Total Price", format_price(total_price, price_segment.currency or default_currency)
         )
 
-        total_duration = sum(flight.duration for flight in flight_segments)
-        table.add_row("Total Duration", format_duration(total_duration))
+        # Travel time = first takeoff to final landing of each direction, layovers
+        # included (Google's own per-itinerary duration), so it is shown per
+        # direction rather than summed across a round trip.
+        for idx, flight in enumerate(flight_segments):
+            table.add_row(
+                f"{_direction_label(idx, num_legs, is_multi_city)} travel time".strip(),
+                _travel_time_text(flight),
+            )
         total_stops = sum(flight.stops for flight in flight_segments)
         table.add_row("Total Stops", str(total_stops))
 
@@ -473,14 +490,10 @@ def display_flight_results(
         # Create segments tables for each direction
         all_segments = []
         for idx, flight in enumerate(flight_segments):
-            if num_legs == 1:
-                direction = ""
-            elif is_multi_city:
-                direction = f"Leg {idx + 1}"
-            else:
-                direction = "Outbound" if idx == 0 else "Return"
+            direction = _direction_label(idx, num_legs, is_multi_city)
             segments = Table(
-                title=(f"{direction} Flight Segments" if direction else "Flight Segments"),
+                title=(f"{direction} Flight Segments" if direction else "Flight Segments")
+                + f" · {_travel_time_text(flight)}",
                 box=box.ROUNDED,
             )
             segments.add_column("Flight", style="cyan", no_wrap=True)
