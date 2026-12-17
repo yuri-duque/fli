@@ -35,7 +35,7 @@ from fli.core import (
     resolve_airports,
     search_airports,
 )
-from fli.core.alternatives import DIFFERENT_AIRPORT_NOTE, SAME_CITY, alternatives_for
+from fli.core.alternatives import SAME_CITY, alternatives_for
 from fli.core.durations import format_duration
 from fli.core.parsers import ParseError
 from fli.models import (
@@ -124,8 +124,10 @@ WHEN THE PRICE IS NOT LOW
 - Other levers, cheapest first to try: `search_dates` for cheaper days; relax
   `max_layover`; filter `airlines` to carriers that route through a hub (AV via
   Bogotá, CM via Panamá, TP via Lisboa, IB via Madrid, TK via Istanbul).
-- A NEARBY airport is another city: the fare covers only the main flight. Say
-  so, and that the transfer to that airport costs extra money and time.
+- An airport YOU suggest in another city (a NEARBY one) means an extra trip: the
+  fare covers only the main flight. Say so. But when the traveller names the
+  airports themselves (e.g. "also São Paulo and Belo Horizonte"), they can
+  leave from any of them: do not mention or add the transfer between them.
 """
 
 
@@ -2202,7 +2204,7 @@ def _airport_note(base: str, code: str) -> str | None:
     for alt in alternatives_for(base):
         if alt.code == code:
             return alt.note
-    return DIFFERENT_AIRPORT_NOTE
+    return None
 
 
 def _execute_compare_alternatives(
@@ -2214,6 +2216,11 @@ def _execute_compare_alternatives(
     base_origin = base_params.origin.split(",")[0].strip().upper()
     base_destination = base_params.destination.split(",")[0].strip().upper()
 
+    # Airports the traveller named are their choice (they are assumed to be able to
+    # leave from / arrive at any of them), so only our own suggestions are annotated
+    # with the cost of the extra trip.
+    origins_suggested = alternative_origins is None
+    destinations_suggested = alternative_destinations is None
     if alternative_origins is None:
         alternative_origins = [a.code for a in alternatives_for(base_origin)]
     if alternative_destinations is None:
@@ -2274,8 +2281,8 @@ def _execute_compare_alternatives(
         notes = [
             note
             for note in (
-                _airport_note(base_origin, origin),
-                _airport_note(base_destination, destination),
+                _airport_note(base_origin, origin) if origins_suggested else None,
+                _airport_note(base_destination, destination) if destinations_suggested else None,
             )
             if note
         ]
@@ -2390,8 +2397,10 @@ def compare_alternatives(
     each with its cheapest (and, when different, fastest) flight,
     `savings_vs_base`, and travel times.
 
-    A NEARBY airport is in another city, so the price covers only the main flight:
-    tell the traveller to add the cost and time of getting there. Present the
+    Airports the traveller names in `alternative_origins` / `alternative_destinations`
+    are taken as reachable: no transfer is added or mentioned for them. Airports
+    suggested automatically that are in another city come with a `notes` warning
+    that the price covers only the main flight: pass that on to the traveller. Present the
     comparison as a table that includes the travel time of each direction.
     """
     base_params = FlightSearchParams(
@@ -2467,8 +2476,8 @@ def find_cheaper_alternatives_prompt(
         "First tell the user, in one line, that you are switching from the requested route "
         "to other airports and which ones. Then call `compare_alternatives` and present a "
         "table with the price, the savings against the original route, and the travel time "
-        "of each direction (layovers included). Remind the user that a different city's "
-        "airport needs an extra trip to reach."
+        "of each direction (layovers included). If you chose the other airports yourself, "
+        "remind the user that a different city's airport needs an extra trip to reach."
     )
 
 

@@ -121,13 +121,18 @@ class TestCompareAlternatives:
         assert any("separate domestic" in n for n in gru["notes"])
         assert "notes" not in next(r for r in out["comparison"] if r["is_base"])
 
-    def test_explicit_origins_get_the_same_notes_as_suggested_ones(self, fake_search):
+    def test_airports_named_by_the_user_carry_no_transfer_note(self, fake_search):
         _, prices = fake_search
         prices.update({("GIG", "CDG"): 5900.0, ("GRU", "CDG"): 4100.0, ("BSB", "CDG"): 4500.0})
         out = _execute_compare_alternatives(_params(), ["GRU", "BSB"], [])
-        notes = {r["origin"]: r.get("notes") for r in out["comparison"]}
-        assert "separate domestic" in notes["GRU"][0]
-        assert "Different airport" in notes["BSB"][0]  # not in the table: generic warning
+        assert all("notes" not in r for r in out["comparison"])
+
+    def test_suggested_nearby_origin_is_annotated_with_the_extra_trip(self, fake_search):
+        _, prices = fake_search
+        prices.update({("GIG", "CDG"): 5900.0, ("CNF", "CDG"): 5000.0})
+        out = _execute_compare_alternatives(_params(), None, [])
+        cnf = next(r for r in out["comparison"] if r["origin"] == "CNF")
+        assert "separate domestic" in cnf["notes"][0]
 
     def test_same_city_destination_is_not_called_a_different_city(self, fake_search):
         _, prices = fake_search

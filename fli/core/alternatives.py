@@ -20,11 +20,6 @@ SAME_CITY = "SAME_CITY"
 NEARBY = "NEARBY"
 
 SAME_CITY_NOTE = "Same metro area: no trip to another city, but check how to get to this airport."
-# For an airport the table does not know (e.g. one the traveller named).
-DIFFERENT_AIRPORT_NOTE = (
-    "Different airport: the fare covers only the main flight; getting to it "
-    "(or from it) costs extra time and money."
-)
 
 # Airports of one metro area. First entry is the main international airport.
 _CITIES: dict[str, tuple[str, ...]] = {

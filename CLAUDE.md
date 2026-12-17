@@ -275,7 +275,7 @@ Same trip from/to several airports, ranked by price. Local addition (this fork).
   same city only), pass `[]` for none. At most `MAX_COMPARE_PAIRS` (6) pairs; each costs
   a full `search_flights`.
 - Each row has `price`, `savings_vs_base`, `cheapest` (and `fastest` when different) and
-  `notes`: a NEARBY airport is another city, so the fare excludes the trip to it.
+  `notes` (only for airports the tool suggested itself): a NEARBY airport is another city, so the fare excludes the trip to it. Airports the user names are taken as reachable: no note, no transfer counted.
 
 Every serialized flight carries door-to-door travel time (layovers included):
 `travel_time` / `travel_time_minutes` / `stops`, prefixed `outbound_` / `return_` on round

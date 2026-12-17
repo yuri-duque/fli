@@ -187,7 +187,7 @@ For HTTP integrations, the client should send:
 - Search the route the user asked for first. Do not switch to other airports just because you can.
 - Only when prices are not low (the user says it is expensive, or nothing fits the budget they gave): tell the user in one line that you are changing the search and which airports you will try, then call `compare_alternatives` (for example GIG with GRU, VCP and CNF). If the user names airports (São Paulo, Belo Horizonte), pass them as `alternative_origins`. Never change origin or destination silently.
 - Other levers: `search_dates` for cheaper days, a looser `max_layover`, and `airlines` filters for carriers that route through a hub (AV via Bogotá, CM via Panamá, TP via Lisboa, IB via Madrid, TK via Istanbul).
-- An airport in another city means an extra trip: the fare covers only the main flight, so say that the transfer costs extra money and time.
+- When you suggest an airport in another city, say that the fare covers only the main flight and the transfer costs extra. When the user names the airports ("also São Paulo and Belo Horizonte"), take them as reachable: do not add or mention the transfer between them.
 
 ## Claude Desktop setup
 

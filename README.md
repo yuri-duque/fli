@@ -57,7 +57,7 @@ The MCP server provides these main tools:
 
 Every flight result carries its door-to-door travel time (first takeoff to final landing, layovers included): `travel_time` on one-way, `outbound_travel_time` / `return_travel_time` on round trips. The CLI shows it per direction in each result table.
 
-`compare_alternatives` is for when the price is not low. Search the requested route first; only if it is expensive, tell the user and compare other airports. A different city's airport needs an extra trip, which the fare does not include.
+`compare_alternatives` is for when the price is not low. Search the requested route first; only if it is expensive, tell the user and compare other airports. Airports you name are taken as reachable (no transfer is counted); airports the tool suggests in another city come with a note that the fare does not include the trip to them.
 
 #### `search_flights` Parameters
 
